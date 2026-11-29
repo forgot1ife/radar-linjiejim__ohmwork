@@ -197,7 +197,8 @@ export function LessonPage() {
             className="mt-4 flex max-w-[680px] flex-wrap items-center gap-3 rounded-lg border bg-sunken px-4 py-3 text-small"
           >
             <Cloud className="size-4 shrink-0 text-muted-foreground" />
-            <p className="min-w-0 flex-1 text-muted-foreground">
+            {/* min width so on a phone the buttons wrap to their own line instead of squeezing the text */}
+            <p className="min-w-[14rem] flex-1 text-muted-foreground">
               进度已保存在本地。登录账号后，换设备或清缓存也不会丢。
             </p>
             <div className="flex items-center gap-1.5">

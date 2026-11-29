@@ -52,7 +52,7 @@ export function AccountDialog() {
 
           <div className="flex items-center justify-between gap-3 rounded-lg border px-3.5 py-3">
             <p className="min-w-0 text-caption text-muted-foreground">
-              这个账号在 Jim 的其他站点通用。改密码在账号中心。
+              修改密码请到账号中心。
             </p>
             <Button asChild variant="ghost" size="sm">
               <a href={accountCenterUrl()} target="_blank" rel="noreferrer">

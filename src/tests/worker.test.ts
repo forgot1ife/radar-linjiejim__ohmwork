@@ -159,7 +159,7 @@ describe("account service", () => {
       expect(page.headers.get("Content-Security-Policy")).toContain("frame-ancestors 'none'")
       expect(page.headers.get("X-Frame-Options")).toBe("DENY")
       const htmlText = await page.text()
-      expect(htmlText).toContain("登录后回到 <strong>Ohmwork</strong>")
+      expect(htmlText).toContain("登录后，<strong>Ohmwork</strong> 的学习进度会保存在账号里")
       expect(htmlText).toContain('autocomplete="current-password"')
       expect(await (await get({ ...ok, mode: "register" })).text()).toContain("创建账号")
 
