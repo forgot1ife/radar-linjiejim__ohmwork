@@ -19,11 +19,14 @@ const ShellCtx = React.createContext<{ collapsed: boolean; closeMobile: () => vo
 export function AppShell({
   sidebar,
   brand,
+  actions,
   footer,
   children,
 }: {
   sidebar: React.ReactNode
   brand: React.ReactNode
+  /** Small icon controls (e.g. appearance) beside the brand: left of the collapse button, right end of the mobile top bar. Hidden while collapsed. */
+  actions?: React.ReactNode
   /** Account, settings entry. Hidden while collapsed. */
   footer?: React.ReactNode
   children: React.ReactNode
@@ -54,6 +57,7 @@ export function AppShell({
         >
           <div className={cn("flex h-12 shrink-0 items-center gap-2 px-3", collapsed && "justify-center px-0")}>
             {!collapsed && <div className="min-w-0 flex-1 truncate">{brand}</div>}
+            {!collapsed && actions}
             <IconButton label={collapsed ? s().expandSidebar : s().collapseSidebar} size="icon-sm" onClick={toggle} className="text-muted-foreground">
               <PanelLeft />
             </IconButton>
@@ -69,6 +73,7 @@ export function AppShell({
             <Menu />
           </IconButton>
           <div className="min-w-0 flex-1 truncate">{brand}</div>
+          {actions}
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto">{children}</div>
       </div>

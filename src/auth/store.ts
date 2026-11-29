@@ -32,7 +32,6 @@ import {
 
 const TOKEN_KEY = "ohmwork:token"
 const USER_KEY = "ohmwork:user"
-const PROMPT_DISMISSED_KEY = "ohmwork:login-prompt-dismissed"
 /** sessionStorage: survives the round trip to the account center in this tab, and nowhere else. */
 const PENDING_LOGIN_KEY = "ohmwork:pending-login"
 const PENDING_LOGIN_TTL_MS = 1000 * 60 * 15
@@ -89,22 +88,6 @@ function readCachedUser(): PublicUser | null {
     return raw ? (JSON.parse(raw) as PublicUser) : null
   } catch {
     return null
-  }
-}
-
-export function isLoginPromptDismissed(): boolean {
-  try {
-    return localStorage.getItem(PROMPT_DISMISSED_KEY) === "1"
-  } catch {
-    return false
-  }
-}
-
-export function dismissLoginPrompt() {
-  try {
-    localStorage.setItem(PROMPT_DISMISSED_KEY, "1")
-  } catch {
-    // ignore
   }
 }
 

@@ -1,12 +1,12 @@
 import * as React from "react"
 import { Link, useNavigate, useParams } from "react-router-dom"
 import { MDXProvider } from "@mdx-js/react"
-import { ArrowLeft, ArrowRight, Check, Clock, Cloud, X } from "lucide-react"
+import { ArrowLeft, ArrowRight, Check, Clock } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
-import { Button, IconButton } from "@/components/ui/button"
+import { Button } from "@/components/ui/button"
 import { Page } from "@/components/ui/page"
 import { StateView } from "@/components/ui/state"
-import { dismissLoginPrompt, isLoginPromptDismissed, startLogin, useAuth } from "@/auth/store"
+import { startLogin, useAuth } from "@/auth/store"
 import { LESSONS, chapterPath, findLesson, lessonPath, type Level } from "@/curriculum/curriculum"
 import { setLessonDone, useProgress } from "@/curriculum/progress"
 import { TocContext, mdxComponents } from "@/mdx/components"
@@ -60,7 +60,6 @@ export function LessonPage() {
   const auth = useAuth()
   const ref = findLesson(chapterId, lessonSlug)
   const [toc, setToc] = React.useState<TocItem[]>([])
-  const [showLoginPrompt, setShowLoginPrompt] = React.useState(false)
   const tocApi = React.useMemo(
     () => ({
       register: (id: string, text: string) => {
@@ -70,11 +69,6 @@ export function LessonPage() {
     }),
     [],
   )
-
-  const lessonKey = ref?.key
-  React.useEffect(() => {
-    setShowLoginPrompt(false)
-  }, [lessonKey])
 
   // the lessons either side are the likely next clicks: fetch them while the reader reads
   const at = ref?.index
@@ -157,15 +151,7 @@ export function LessonPage() {
               标记为未学
             </Button>
           ) : (
-            <Button
-              variant="primary"
-              onClick={() => {
-                setLessonDone(key, true)
-                if (auth.status === "guest" && !isLoginPromptDismissed()) {
-                  setShowLoginPrompt(true)
-                }
-              }}
-            >
+            <Button variant="primary" onClick={() => setLessonDone(key, true)}>
               <Check />
               完成本课
             </Button>
@@ -190,36 +176,18 @@ export function LessonPage() {
           </div>
         </footer>
 
-        {showLoginPrompt && auth.status === "guest" && (
-          <div
-            role="region"
-            aria-label="登录同步提示"
-            className="mt-4 flex max-w-[680px] flex-wrap items-center gap-3 rounded-lg border bg-sunken px-4 py-3 text-small"
-          >
-            <Cloud className="size-4 shrink-0 text-muted-foreground" />
-            {/* min width so on a phone the buttons wrap to their own line instead of squeezing the text */}
-            <p className="min-w-[14rem] flex-1 text-muted-foreground">
-              进度已保存在本地。登录账号后，换设备或清缓存也不会丢。
-            </p>
-            <div className="flex items-center gap-1.5">
-              <Button size="sm" variant="secondary" onClick={() => void startLogin()}>
-                登录保存进度
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => {
-                  dismissLoginPrompt()
-                  setShowLoginPrompt(false)
-                }}
-              >
-                不再提示
-              </Button>
-              <IconButton label="关闭提示" size="icon-sm" tooltip={false} onClick={() => setShowLoginPrompt(false)}>
-                <X />
-              </IconButton>
-            </div>
-          </div>
+        {/* guests only: one quiet line at the very end, nothing pops up; signing in is the reader's call */}
+        {auth.status === "guest" && (
+          <p className="mt-6 max-w-[680px] text-small text-muted-foreground">
+            <button
+              type="button"
+              onClick={() => void startLogin()}
+              className="text-foreground underline decoration-input underline-offset-4 transition-colors duration-(--duration-fast) hover:decoration-foreground"
+            >
+              登录
+            </button>
+            后可以保存学习进度
+          </p>
         )}
       </Page>
 

@@ -4,7 +4,7 @@ import { BookA, Calculator, Circle, CircleCheck, CloudOff, Home, Moon, Search, S
 import { AppShell, NavGroup, NavItem } from "@/components/ui/app-shell"
 import { CommandGroup, CommandItem, CommandPalette, useCommandPalette } from "@/components/ui/command-palette"
 import { Kbd } from "@/components/ui/kbd"
-import { Segmented } from "@/components/ui/segmented"
+import { IconButton } from "@/components/ui/button"
 import { AccountDialog } from "@/auth/AccountDialog"
 import { displayName, initAuth, openAccountDialog, startLogin, useAuth } from "@/auth/store"
 import { resolveAppearance, useAppearance } from "@/lib/appearance"
@@ -153,51 +153,50 @@ function AccountFooterEntry() {
 }
 
 /**
- * Two choices, light and dark; with nothing picked the site follows the OS.
- * Picking whatever the OS is showing right now hands the choice back to the OS,
- * so "follow the system" stays reachable without a third button. A stored pick
- * outlives later OS switches; while it happens to match the OS, getting back
- * to "follow" takes the other option first, then this one again.
+ * One icon in the top bar: light or dark, showing where a click takes you. With nothing picked the
+ * site follows the OS. Switching to whatever the OS is showing right now hands the choice back to the
+ * OS, so "follow the system" stays reachable without a third state. A stored pick outlives later OS
+ * switches.
  */
 function AppearanceToggle() {
   const { resolved, setAppearance } = useAppearance()
-  const pick = (v: "light" | "dark") => setAppearance(v === resolveAppearance("system") ? "system" : v)
+  const next = resolved === "dark" ? "light" : "dark"
   return (
-    <Segmented<"light" | "dark">
-      size="sm"
-      aria-label="外观"
-      value={resolved}
-      onValueChange={pick}
-      options={[
-        { value: "light", icon: <Sun />, label: <span className="sr-only">浅色</span> },
-        { value: "dark", icon: <Moon />, label: <span className="sr-only">深色</span> },
-      ]}
-    />
+    <IconButton
+      label={next === "dark" ? "切换到深色" : "切换到浅色"}
+      size="icon-sm"
+      className="text-muted-foreground"
+      onClick={() => setAppearance(next === resolveAppearance("system") ? "system" : next)}
+    >
+      {next === "dark" ? <Moon /> : <Sun />}
+    </IconButton>
   )
 }
 
-/** Bottom of the sidebar: optional account sync, where the code lives, who made it, light or dark. */
+/** Bottom of the sidebar: optional account sync, then one quiet line for where the code lives and who made it. */
 function SidebarFooter() {
   return (
     <div className="flex flex-col gap-0.5">
       <AccountFooterEntry />
-      <div className="flex items-center justify-between gap-2">
-        <a
-          href={REPO_URL}
-          target="_blank"
-          rel="noreferrer"
-          className="flex h-(--nav-item-h) min-w-0 items-center gap-2 rounded-md px-2 text-body text-muted-foreground transition-colors duration-(--duration-fast) hover:bg-accent hover:text-foreground"
-        >
-          <GitHubMark className="size-4 shrink-0" />
-          <span className="truncate">GitHub</span>
-        </a>
-        <AppearanceToggle />
-      </div>
-      <p className="px-2 pb-0.5 text-caption text-faint-foreground">
-        作者{" "}
-        <a href={AUTHOR.url} target="_blank" rel="noreferrer" className="text-muted-foreground underline decoration-input underline-offset-4 hover:text-foreground hover:decoration-foreground">
-          {AUTHOR.name}
-        </a>
+      {/* inline, not flex: the space before "by" is a real one, for copying and screen readers */}
+      <p className="flex h-(--nav-item-h) min-w-0 items-center px-2 text-muted-foreground">
+        <span className="truncate">
+          <a
+            href={REPO_URL}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-2 align-middle text-body transition-colors duration-(--duration-fast) hover:text-foreground"
+          >
+            <GitHubMark className="size-4 shrink-0" />
+            GitHub
+          </a>{" "}
+          <span className="align-middle text-caption text-faint-foreground">
+            by{" "}
+            <a href={AUTHOR.url} target="_blank" rel="noreferrer" className="underline decoration-input underline-offset-4 transition-colors duration-(--duration-fast) hover:text-foreground hover:decoration-foreground">
+              {AUTHOR.name}
+            </a>
+          </span>
+        </span>
       </p>
     </div>
   )
@@ -264,7 +263,12 @@ export function Shell() {
   }, [])
   return (
     <>
-      <AppShell brand={<Brand />} sidebar={<SideNav onSearch={() => setOpen(true)} />} footer={<SidebarFooter />}>
+      <AppShell
+        brand={<Brand />}
+        actions={<AppearanceToggle />}
+        sidebar={<SideNav onSearch={() => setOpen(true)} />}
+        footer={<SidebarFooter />}
+      >
         {/* full height, so a page that fills the window (Page fill) can size itself to it */}
         <div ref={content} className="h-full">
           <Outlet />

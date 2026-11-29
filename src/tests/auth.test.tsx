@@ -20,6 +20,8 @@ import type { Env } from "../../worker/src/types"
 
 const ACCOUNT = "https://account.test"
 const closers: (() => void)[] = []
+/** Requests to the account service still running; teardown waits for them (see afterEach). */
+let inFlight = 0
 
 function installAccountService(opts: { patchDelayMs?: number } = {}) {
   const { db, close } = createSqliteD1(":memory:")
@@ -30,18 +32,23 @@ function installAccountService(opts: { patchDelayMs?: number } = {}) {
   const offline = new Set<string>()
   const patches = { inFlight: 0, maxInFlight: 0 }
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const req = new Request(input, init)
-    // what the browser adds to a cross-origin fetch
-    req.headers.set("Origin", window.location.origin)
-    if (offline.has(new URL(req.url).pathname)) throw new TypeError("Failed to fetch")
-    if (req.method !== "PATCH") return handleRequest(req, env)
-    patches.inFlight++
-    patches.maxInFlight = Math.max(patches.maxInFlight, patches.inFlight)
+    inFlight++
     try {
-      if (opts.patchDelayMs) await new Promise((r) => setTimeout(r, opts.patchDelayMs))
-      return await handleRequest(req, env)
+      const req = new Request(input, init)
+      // what the browser adds to a cross-origin fetch
+      req.headers.set("Origin", window.location.origin)
+      if (offline.has(new URL(req.url).pathname)) throw new TypeError("Failed to fetch")
+      if (req.method !== "PATCH") return await handleRequest(req, env)
+      patches.inFlight++
+      patches.maxInFlight = Math.max(patches.maxInFlight, patches.inFlight)
+      try {
+        if (opts.patchDelayMs) await new Promise((r) => setTimeout(r, opts.patchDelayMs))
+        return await handleRequest(req, env)
+      } finally {
+        patches.inFlight--
+      }
     } finally {
-      patches.inFlight--
+      inFlight--
     }
   })
   vi.stubGlobal("fetch", fetchMock)
@@ -148,7 +155,12 @@ beforeEach(() => {
   resetAuthForTest()
 })
 
-afterEach(() => {
+afterEach(async () => {
+  // A test may end while a request it started is still running (e.g. /v1/me after the cached user already
+  // shows). Let it finish against this test's service: torn down first, it would fail and its late result
+  // would land in the next test's freshly reset store.
+  await waitFor(() => expect(inFlight).toBe(0))
+  await new Promise((r) => setTimeout(r, 0))
   cleanup()
   vi.unstubAllGlobals()
   setAccountBaseForTest(null)
@@ -161,27 +173,33 @@ describe("optional sign-in & cloud sync", () => {
   it("stays completely hidden when the account service is unconfigured", async () => {
     renderApp("/learn/basics/ohms-law")
     expect(screen.queryByRole("button", { name: "登录同步进度" })).toBeNull()
-
+    expect(screen.queryByText("后可以保存学习进度")).toBeNull()
     fireEvent.click(screen.getByRole("button", { name: "完成本课" }))
-    expect(screen.queryByRole("region", { name: "登录同步提示" })).toBeNull()
+    expect(screen.queryByText("后可以保存学习进度")).toBeNull()
   })
 
-  it("prompts gently once on lesson completion and respects 不再提示", async () => {
-    installAccountService()
+  it("ends each lesson with one quiet line for guests, and nothing pops up on completion", async () => {
+    const svc = installAccountService()
     renderApp("/learn/basics/ohms-law")
 
-    await waitFor(() => expect(screen.getByRole("button", { name: "登录同步进度" })).toBeTruthy())
-
+    // there from the start, the same before and after 完成本课; no dialog, nothing to dismiss
+    const line = (await screen.findByText("后可以保存学习进度")).closest("p")!
+    expect(line.textContent).toBe("登录后可以保存学习进度")
     fireEvent.click(screen.getByRole("button", { name: "完成本课" }))
-    const banner = await screen.findByRole("region", { name: "登录同步提示" })
-    expect(banner.textContent).toContain("进度已保存在本地")
+    expect(screen.queryByRole("dialog")).toBeNull()
+    expect(screen.queryByRole("button", { name: "不再提示" })).toBeNull()
+    expect(screen.getByText("后可以保存学习进度")).toBeTruthy()
 
-    fireEvent.click(within(banner).getByRole("button", { name: "不再提示" }))
-    expect(screen.queryByRole("region", { name: "登录同步提示" })).toBeNull()
+    // its 登录 goes to the account center
+    fireEvent.click(within(line).getByRole("button", { name: "登录" }))
+    await waitFor(() => expect(svc.navigations).toHaveLength(1))
+    expect(svc.navigations[0]).toContain(`${ACCOUNT}/authorize?`)
 
-    fireEvent.click(screen.getByRole("button", { name: "标记为未学" }))
-    fireEvent.click(screen.getByRole("button", { name: "完成本课" }))
-    expect(screen.queryByRole("region", { name: "登录同步提示" })).toBeNull()
+    // signed in, the line is gone
+    signInBrowserAs(await svc.issueToken("reader"))
+    loadPage("/learn/basics/ohms-law")
+    await waitFor(() => expect(screen.getByRole("button", { name: "reader" })).toBeTruthy())
+    expect(screen.queryByText("后可以保存学习进度")).toBeNull()
   })
 
   it("signs in through the account center, merges this device's guest progress, and syncs toggles", async () => {
