@@ -178,19 +178,20 @@ function SidebarFooter() {
   return (
     <div className="flex flex-col gap-0.5">
       <AccountFooterEntry />
-      {/* inline, not flex: the space before "by" is a real one, for copying and screen readers */}
+      {/* inline, not flex: the space before "by" is a real one, for copying and screen readers. "GitHub" and the
+          smaller "by Jim Lin" share one baseline; the icon is centred and stays out of the baseline. */}
       <p className="flex h-(--nav-item-h) min-w-0 items-center px-2 text-muted-foreground">
         <span className="truncate">
           <a
             href={REPO_URL}
             target="_blank"
             rel="noreferrer"
-            className="inline-flex items-center gap-2 align-middle text-body transition-colors duration-(--duration-fast) hover:text-foreground"
+            className="inline-flex items-baseline gap-2 text-body transition-colors duration-(--duration-fast) hover:text-foreground"
           >
-            <GitHubMark className="size-4 shrink-0" />
+            <GitHubMark className="size-4 shrink-0 self-center" />
             GitHub
           </a>{" "}
-          <span className="align-middle text-caption text-faint-foreground">
+          <span className="text-caption text-faint-foreground">
             by{" "}
             <a href={AUTHOR.url} target="_blank" rel="noreferrer" className="underline decoration-input underline-offset-4 transition-colors duration-(--duration-fast) hover:text-foreground hover:decoration-foreground">
               {AUTHOR.name}
