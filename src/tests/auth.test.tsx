@@ -1,110 +1,110 @@
 /**
- * End-to-end frontend + D1 worker integration tests:
- * optional login button, lesson completion prompt with "不再提示",
- * register/login, progress merge & unmark sync, account binding, and account switch isolation.
+ * Ohmwork's sign-in and progress sync against the real account service (worker/, in-memory SQLite):
+ * login button and lesson prompt, the round trip to the account center, guest progress merge, sync,
+ * refusing return codes this tab did not ask for, sign-out.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { MemoryRouter, Route, Routes } from "react-router-dom"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { Toaster } from "@/components/ui/toast"
-import { setApiBaseForTest } from "@/auth/api"
+import { setAccountBaseForTest } from "@/auth/api"
 import { resetAuthForTest, setExternalNavigatorForTest } from "@/auth/store"
 import { setLessonDone } from "@/curriculum/progress"
 import { LessonPage } from "@/site/LessonPage"
 import { Shell } from "@/site/Shell"
 import { createSqliteD1 } from "../../worker/sqlite-d1.mjs"
 import { handleRequest } from "../../worker/src/app"
+import { pkceChallenge, randomToken } from "../../worker/src/crypto"
 import type { Env } from "../../worker/src/types"
 
-const API_ORIGIN = "https://api.ohmwork.test"
+const ACCOUNT = "https://account.test"
 const closers: (() => void)[] = []
 
-function installWorkerFetch(opts: { withGithub?: boolean; patchDelayMs?: number } = {}) {
+function installAccountService(opts: { patchDelayMs?: number } = {}) {
   const { db, close } = createSqliteD1(":memory:")
   closers.push(close)
-  const env: Env = {
-    DB: db,
-    ALLOWED_ORIGINS: "http://localhost:3000,http://localhost:5273,https://ohmwork.linjiejim.com",
-    PUBLIC_BASE_URL: API_ORIGIN,
-    GITHUB_CLIENT_ID: opts.withGithub === false ? "" : "test-client",
-    GITHUB_CLIENT_SECRET: opts.withGithub === false ? "" : "test-secret",
-  }
+  const env: Env = { DB: db, APPS: { ohmwork: { name: "Ohmwork", origins: [window.location.origin] } } }
 
-  const ghFetch: typeof fetch = async (input, init) => {
-    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
-    if (url === "https://github.com/login/oauth/access_token") {
-      return new Response(JSON.stringify({ access_token: "gh-tok-1" }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      })
-    }
-    if (url === "https://api.github.com/user") {
-      return new Response(JSON.stringify({ id: 9001, login: "octo-ee", name: "Octo", avatar_url: null }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      })
-    }
-    throw new Error(`Unexpected upstream fetch: ${url} (${init?.method ?? "GET"})`)
-  }
-
-  // paths listed here fail like a dropped connection; PATCH /progress can be slowed down to overlap requests
+  // paths listed here fail like a dropped connection; PATCH can be slowed down so requests would overlap
   const offline = new Set<string>()
-  const patches = { inFlight: 0, maxInFlight: 0, count: 0 }
+  const patches = { inFlight: 0, maxInFlight: 0 }
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const req = input instanceof Request ? input : new Request(input, init)
+    const req = new Request(input, init)
+    // what the browser adds to a cross-origin fetch
+    req.headers.set("Origin", window.location.origin)
     if (offline.has(new URL(req.url).pathname)) throw new TypeError("Failed to fetch")
-    if (req.method === "PATCH") {
-      patches.count++
-      patches.inFlight++
-      patches.maxInFlight = Math.max(patches.maxInFlight, patches.inFlight)
-      try {
-        if (opts.patchDelayMs) await new Promise((r) => setTimeout(r, opts.patchDelayMs))
-        return await handleRequest(req, env, { fetchImpl: ghFetch })
-      } finally {
-        patches.inFlight--
-      }
+    if (req.method !== "PATCH") return handleRequest(req, env)
+    patches.inFlight++
+    patches.maxInFlight = Math.max(patches.maxInFlight, patches.inFlight)
+    try {
+      if (opts.patchDelayMs) await new Promise((r) => setTimeout(r, opts.patchDelayMs))
+      return await handleRequest(req, env)
+    } finally {
+      patches.inFlight--
     }
-    return handleRequest(req, env, { fetchImpl: ghFetch })
   })
   vi.stubGlobal("fetch", fetchMock)
-  setApiBaseForTest(API_ORIGIN)
+  setAccountBaseForTest(ACCOUNT)
 
-  return { db, env, ghFetch, fetchMock, offline, patches }
-}
+  // full-page navigations to the account center are captured instead of performed
+  const navigations: string[] = []
+  setExternalNavigatorForTest((url) => navigations.push(url))
 
-async function apiCall(env: Env, path: string, init: { method?: string; token?: string; body?: unknown } = {}) {
-  const headers: Record<string, string> = {}
-  if (init.token) headers.Authorization = `Bearer ${init.token}`
-  if (init.body !== undefined) headers["Content-Type"] = "application/json"
-  return handleRequest(
-    new Request(`${API_ORIGIN}${path}`, {
-      method: init.method ?? "GET",
-      headers,
-      body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
-    }),
-    env,
-  )
-}
-
-const localDoneKeys = () => Object.keys(JSON.parse(localStorage.getItem("ohmwork:done") ?? "{}")).sort()
-
-async function serverDoneKeys(db: ReturnType<typeof createSqliteD1>["db"], username: string) {
-  const r = await db
-    .prepare(
-      `SELECT p.lesson_key FROM progress p JOIN users u ON u.id = p.user_id
-       WHERE u.username_lower = ? ORDER BY p.lesson_key`,
+  /** What the visitor does on the account center page for this sign-in request; returns where it sends them. */
+  const accountCenter = async (authorizeUrl: string, form: Record<string, string>) => {
+    const q = new URL(authorizeUrl).searchParams
+    const fields = Object.fromEntries(
+      ["app", "redirect_uri", "state", "code_challenge", "code_challenge_method"].map((k) => [k, q.get(k) ?? ""]),
     )
-    .bind(username)
-    .all<{ lesson_key: string }>()
-  return r.results.map((x) => x.lesson_key)
-}
+    const res = await handleRequest(
+      new Request(`${ACCOUNT}/authorize`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: ACCOUNT },
+        body: new URLSearchParams({ ...fields, ...form }).toString(),
+      }),
+      env,
+    )
+    expect(res.status).toBe(303)
+    return new URL(res.headers.get("Location")!)
+  }
 
-/** A page reload: same localStorage, fresh app state. */
-function reload(initialUrl = "/learn/basics/ohms-law") {
-  cleanup()
-  resetAuthForTest()
-  return renderApp(initialUrl)
+  /** A token for this site without going through the UI (for tests about what happens after sign-in). */
+  const issueToken = async (username: string) => {
+    const verifier = randomToken(32)
+    const redirectUri = `${window.location.origin}/`
+    const authorize = `${ACCOUNT}/authorize?${new URLSearchParams({
+      app: "ohmwork",
+      redirect_uri: redirectUri,
+      state: randomToken(16),
+      code_challenge: await pkceChallenge(verifier),
+      code_challenge_method: "S256",
+    })}`
+    const back = await accountCenter(authorize, { action: "register", username, password: "pass123456", confirm: "pass123456" })
+    const code = new URLSearchParams(back.hash.slice(1)).get("acct_code")!
+    const res = await handleRequest(
+      new Request(`${ACCOUNT}/v1/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: window.location.origin },
+        body: JSON.stringify({ app: "ohmwork", code, code_verifier: verifier, redirect_uri: redirectUri }),
+      }),
+      env,
+    )
+    return { ...((await res.json()) as { token: string; user: unknown }), back }
+  }
+
+  const serverDone = async (username: string) => {
+    const r = await db
+      .prepare(
+        `SELECT p.item_key FROM progress p JOIN users u ON u.id = p.user_id
+         WHERE u.username_lower = ? AND p.app = 'ohmwork' ORDER BY p.item_key`,
+      )
+      .bind(username)
+      .all<{ item_key: string }>()
+    return r.results.map((x) => x.item_key)
+  }
+
+  return { db, env, offline, patches, navigations, accountCenter, issueToken, serverDone }
 }
 
 function renderApp(initialUrl = "/learn/basics/ohms-law") {
@@ -123,10 +123,27 @@ function renderApp(initialUrl = "/learn/basics/ohms-law") {
   )
 }
 
+/** The browser coming back to a URL (same localStorage and sessionStorage, fresh app state). */
+function loadPage(url: URL | string, route = "/learn/basics/ohms-law") {
+  const u = new URL(url, window.location.origin)
+  window.history.replaceState(null, "", `${u.pathname}${u.search}${u.hash}`)
+  cleanup()
+  resetAuthForTest()
+  return renderApp(route)
+}
+
+const localDone = () => Object.keys(JSON.parse(localStorage.getItem("ohmwork:done") ?? "{}")).sort()
+
+function signInBrowserAs(acc: { token: string; user: unknown }) {
+  localStorage.setItem("ohmwork:token", acc.token)
+  localStorage.setItem("ohmwork:user", JSON.stringify(acc.user))
+}
+
 beforeEach(() => {
   localStorage.clear()
+  sessionStorage.clear()
   window.history.replaceState(null, "", "/")
-  setApiBaseForTest(null)
+  setAccountBaseForTest(null)
   setExternalNavigatorForTest(null)
   resetAuthForTest()
 })
@@ -134,14 +151,14 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
-  setApiBaseForTest(null)
+  setAccountBaseForTest(null)
   setExternalNavigatorForTest(null)
   resetAuthForTest()
   while (closers.length > 0) closers.pop()?.()
 })
 
-describe("optional login & cloud sync", () => {
-  it("stays completely hidden when cloud sync API is unconfigured", async () => {
+describe("optional sign-in & cloud sync", () => {
+  it("stays completely hidden when the account service is unconfigured", async () => {
     renderApp("/learn/basics/ohms-law")
     expect(screen.queryByRole("button", { name: "登录同步进度" })).toBeNull()
 
@@ -150,7 +167,7 @@ describe("optional login & cloud sync", () => {
   })
 
   it("prompts gently once on lesson completion and respects 不再提示", async () => {
-    installWorkerFetch()
+    installAccountService()
     renderApp("/learn/basics/ohms-law")
 
     await waitFor(() => expect(screen.getByRole("button", { name: "登录同步进度" })).toBeTruthy())
@@ -167,120 +184,97 @@ describe("optional login & cloud sync", () => {
     expect(screen.queryByRole("region", { name: "登录同步提示" })).toBeNull()
   })
 
-  it("registers with username/password, merges local progress, syncs toggles, and isolates accounts on switch", async () => {
-    const { db } = installWorkerFetch({ withGithub: true })
+  it("signs in through the account center, merges this device's guest progress, and syncs toggles", async () => {
+    const svc = installAccountService()
     setLessonDone("basics/voltage-current-resistance", true)
-
     renderApp("/learn/basics/ohms-law")
-    const loginTrigger = await screen.findByRole("button", { name: "登录同步进度" })
-    fireEvent.click(loginTrigger)
 
-    const dialog = await screen.findByRole("dialog")
-    expect(within(dialog).getByRole("button", { name: /使用 GitHub 登录/ })).toBeTruthy()
+    // the site never shows a password field: it hands over to the account center
+    fireEvent.click(await screen.findByRole("button", { name: "登录同步进度" }))
+    await waitFor(() => expect(svc.navigations).toHaveLength(1))
+    const authorize = new URL(svc.navigations[0])
+    expect(`${authorize.origin}${authorize.pathname}`).toBe(`${ACCOUNT}/authorize`)
+    expect(authorize.searchParams.get("app")).toBe("ohmwork")
+    expect(authorize.searchParams.get("redirect_uri")).toBe(`${window.location.origin}/`)
+    expect(authorize.searchParams.get("code_challenge_method")).toBe("S256")
+    expect(document.querySelector('input[type="password"]')).toBeNull()
 
-    fireEvent.click(within(dialog).getByRole("radio", { name: "注册" }))
-    fireEvent.change(within(dialog).getByLabelText("用户名"), { target: { value: "alice_ee" } })
-    fireEvent.change(within(dialog).getByLabelText("密码"), { target: { value: "pass123456" } })
-    fireEvent.change(within(dialog).getByLabelText("确认密码"), { target: { value: "pass123456" } })
-    fireEvent.click(within(dialog).getByRole("button", { name: "创建账号" }))
+    const back = await svc.accountCenter(svc.navigations[0], {
+      action: "register",
+      username: "alice_ee",
+      password: "pass123456",
+      confirm: "pass123456",
+    })
+    loadPage(back)
 
     await waitFor(() => expect(screen.getByRole("button", { name: "alice_ee" })).toBeTruthy())
-    const alice = await db
-      .prepare("SELECT id FROM users WHERE username_lower = ?")
-      .bind("alice_ee")
-      .first<{ id: string }>()
-    expect(alice?.id).toBeTruthy()
-
-    const listKeys = async (userId: string) => {
-      const r = await db
-        .prepare("SELECT lesson_key FROM progress WHERE user_id = ? ORDER BY lesson_key")
-        .bind(userId)
-        .all<{ lesson_key: string }>()
-      return r.results.map((x) => x.lesson_key)
-    }
-
-    await waitFor(async () => {
-      expect(await listKeys(alice!.id)).toContain("basics/voltage-current-resistance")
-    })
+    expect(window.location.hash).toBe("")
+    await waitFor(async () => expect(await svc.serverDone("alice_ee")).toEqual(["basics/voltage-current-resistance"]))
 
     fireEvent.click(screen.getByRole("button", { name: "完成本课" }))
-    await waitFor(async () => {
-      expect(await listKeys(alice!.id)).toContain("basics/ohms-law")
-    })
-
+    await waitFor(async () => expect(await svc.serverDone("alice_ee")).toContain("basics/ohms-law"))
     fireEvent.click(screen.getByRole("button", { name: "标记为未学" }))
-    await waitFor(async () => {
-      expect(await listKeys(alice!.id)).not.toContain("basics/ohms-law")
-    })
+    await waitFor(async () => expect(await svc.serverDone("alice_ee")).not.toContain("basics/ohms-law"))
+  })
 
-    // Open Account dialog → initiate GitHub binding
-    const navSpy = vi.fn()
-    setExternalNavigatorForTest(navSpy)
-    fireEvent.click(screen.getByRole("button", { name: "alice_ee" }))
-    const accountDialog = await screen.findByRole("dialog")
-    fireEvent.click(within(accountDialog).getByRole("button", { name: "绑定 GitHub" }))
-    await waitFor(() => expect(navSpy).toHaveBeenCalledTimes(1))
-    expect(navSpy.mock.calls[0][0]).toContain("https://github.com/login/oauth/authorize")
+  it("drops a return code this tab did not ask for, so nobody can sign this browser into their account", async () => {
+    const svc = installAccountService()
+    // someone else's valid code, e.g. sent in a link
+    const { back } = await svc.issueToken("attacker")
+    const exchanges = () => vi.mocked(fetch).mock.calls.filter(([u]) => String(u).endsWith("/v1/token")).length
 
-    // Sign out (keeps local progress on screen)
-    fireEvent.click(within(accountDialog).getByRole("button", { name: "退出登录" }))
-    await waitFor(() => expect(screen.getByRole("button", { name: "登录同步进度" })).toBeTruthy())
+    loadPage(back)
+    await screen.findByText("这个登录链接已失效，请重新登录")
+    expect(window.location.hash).toBe("")
+    expect(screen.getByRole("button", { name: "登录同步进度" })).toBeTruthy()
+    expect(exchanges()).toBe(0)
 
-    // Register a DIFFERENT user (bob_ee) on the same browser: must NOT inherit alice_ee's cached progress
+    // same with a sign-in pending in this tab but a different state
     fireEvent.click(screen.getByRole("button", { name: "登录同步进度" }))
-    const dialogB = await screen.findByRole("dialog")
-    fireEvent.click(within(dialogB).getByRole("radio", { name: "注册" }))
-    fireEvent.change(within(dialogB).getByLabelText("用户名"), { target: { value: "bob_ee" } })
-    fireEvent.change(within(dialogB).getByLabelText("密码"), { target: { value: "bobpass123" } })
-    fireEvent.change(within(dialogB).getByLabelText("确认密码"), { target: { value: "bobpass123" } })
-    fireEvent.click(within(dialogB).getByRole("button", { name: "创建账号" }))
-
-    await waitFor(() => expect(screen.getByRole("button", { name: "bob_ee" })).toBeTruthy())
-    const bob = await db
-      .prepare("SELECT id FROM users WHERE username_lower = ?")
-      .bind("bob_ee")
-      .first<{ id: string }>()
-    expect(await listKeys(bob!.id)).toEqual([])
+    await waitFor(() => expect(svc.navigations).toHaveLength(1))
+    loadPage(back)
+    await waitFor(() => expect(screen.getAllByText("这个登录链接已失效，请重新登录").length).toBeGreaterThan(0))
+    // refused in the browser, before the server's PKCE check would also refuse it
+    expect(exchanges()).toBe(0)
+    expect(localStorage.getItem("ohmwork:token")).toBeNull()
   })
 
   it("keeps guest progress when the first merge fails, and uploads it on the next load", async () => {
-    const { db, offline } = installWorkerFetch()
+    const svc = installAccountService()
     setLessonDone("basics/voltage-current-resistance", true)
     setLessonDone("basics/power-energy", true)
-
     renderApp("/learn/basics/ohms-law")
-    fireEvent.click(await screen.findByRole("button", { name: "登录同步进度" }))
-    const dialog = await screen.findByRole("dialog")
-    fireEvent.click(within(dialog).getByRole("radio", { name: "注册" }))
-    fireEvent.change(within(dialog).getByLabelText("用户名"), { target: { value: "flaky_net" } })
-    fireEvent.change(within(dialog).getByLabelText("密码"), { target: { value: "pass123456" } })
-    fireEvent.change(within(dialog).getByLabelText("确认密码"), { target: { value: "pass123456" } })
 
-    // the account is created, then the connection drops before the local progress is merged
-    offline.add("/progress/merge")
-    fireEvent.click(within(dialog).getByRole("button", { name: "创建账号" }))
+    fireEvent.click(await screen.findByRole("button", { name: "登录同步进度" }))
+    await waitFor(() => expect(svc.navigations).toHaveLength(1))
+    const back = await svc.accountCenter(svc.navigations[0], {
+      action: "register",
+      username: "flaky_net",
+      password: "pass123456",
+      confirm: "pass123456",
+    })
+
+    // back from the account center, the connection drops before the local progress is merged
+    svc.offline.add("/v1/progress/merge")
+    loadPage(back)
     await waitFor(() => expect(screen.getByRole("button", { name: /flaky_net/ })).toBeTruthy())
-    expect(await serverDoneKeys(db, "flaky_net")).toEqual([])
-    expect(localDoneKeys()).toEqual(["basics/power-energy", "basics/voltage-current-resistance"])
+    await screen.findByText("已登录，本地进度稍后自动上传")
+    expect(await svc.serverDone("flaky_net")).toEqual([])
+    expect(localDone()).toEqual(["basics/power-energy", "basics/voltage-current-resistance"])
 
     // next visit, connection back: the queued lessons go up instead of being overwritten by the empty server copy
-    offline.clear()
-    reload()
+    svc.offline.clear()
+    loadPage("/learn/basics/ohms-law")
     await waitFor(async () =>
-      expect(await serverDoneKeys(db, "flaky_net")).toEqual(["basics/power-energy", "basics/voltage-current-resistance"]),
+      expect(await svc.serverDone("flaky_net")).toEqual(["basics/power-energy", "basics/voltage-current-resistance"]),
     )
-    expect(localDoneKeys()).toEqual(["basics/power-energy", "basics/voltage-current-resistance"])
+    expect(localDone()).toEqual(["basics/power-energy", "basics/voltage-current-resistance"])
     expect(localStorage.getItem("ohmwork:progress-pending")).toBeNull()
   })
 
   it("sends one progress update at a time and ends with the server matching the last click", async () => {
-    const { db, env, patches } = installWorkerFetch({ patchDelayMs: 40 })
-    const reg = (await (
-      await apiCall(env, "/auth/register", { method: "POST", body: { username: "fast_clicker", password: "pass123456" } })
-    ).json()) as { token: string; user: unknown }
-    localStorage.setItem("ohmwork:token", reg.token)
-    localStorage.setItem("ohmwork:user", JSON.stringify(reg.user))
-
+    const svc = installAccountService({ patchDelayMs: 40 })
+    signInBrowserAs(await svc.issueToken("fast_clicker"))
     renderApp("/learn/basics/ohms-law")
     await waitFor(() => expect(screen.getByRole("button", { name: "fast_clicker" })).toBeTruthy())
 
@@ -290,101 +284,37 @@ describe("optional login & cloud sync", () => {
       await new Promise((r) => setTimeout(r, 15))
     }
     await waitFor(() => expect(localStorage.getItem("ohmwork:progress-pending")).toBeNull(), { timeout: 2000 })
-    expect(patches.maxInFlight).toBe(1)
-    expect(await serverDoneKeys(db, "fast_clicker")).toEqual(["basics/ohms-law"])
-    expect(localDoneKeys()).toEqual(["basics/ohms-law"])
+    expect(svc.patches.maxInFlight).toBe(1)
+    expect(await svc.serverDone("fast_clicker")).toEqual(["basics/ohms-law"])
+    expect(localDone()).toEqual(["basics/ohms-law"])
   })
 
-  it("binds GitHub from the return link only for the account that started it", async () => {
-    const { db, env, ghFetch } = installWorkerFetch()
-    const register = async (username: string) =>
-      (await (
-        await apiCall(env, "/auth/register", { method: "POST", body: { username, password: "pass123456" } })
-      ).json()) as { token: string; user: unknown }
-    const linkReturnHash = async (token: string) => {
-      const r = await apiCall(env, "/auth/github/link-start", { method: "POST", token, body: { origin: "http://localhost:3000" } })
-      const state = new URL(((await r.json()) as { url: string }).url).searchParams.get("state")!
-      const cb = await handleRequest(new Request(`${API_ORIGIN}/auth/github/callback?code=c1&state=${state}`), env, {
-        fetchImpl: ghFetch,
-      })
-      return new URL(cb.headers.get("Location")!).hash
-    }
-    const githubOf = async (username: string) =>
-      (
-        await db
-          .prepare("SELECT github_login FROM users WHERE username_lower = ?")
-          .bind(username)
-          .first<{ github_login: string | null }>()
-      )?.github_login ?? null
-    const signInBrowserAs = (acc: { token: string; user: unknown }) => {
-      localStorage.setItem("ohmwork:token", acc.token)
-      localStorage.setItem("ohmwork:user", JSON.stringify(acc.user))
-    }
+  it("signs out here and passes through the account center to sign out there too", async () => {
+    const svc = installAccountService()
+    const acc = await svc.issueToken("leaving")
+    signInBrowserAs(acc)
+    renderApp("/learn/basics/ohms-law")
 
-    const owner = await register("link_owner")
-    const other = await register("someone_else")
+    fireEvent.click(await screen.findByRole("button", { name: "leaving" }))
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByRole("link", { name: /账号中心/ }).getAttribute("href")).toBe(`${ACCOUNT}/`)
+    fireEvent.click(within(dialog).getByRole("button", { name: "退出登录" }))
 
-    // A binding link started by someone_else reaches link_owner's browser: refused, nothing bound
-    signInBrowserAs(owner)
-    window.history.replaceState(null, "", `/${await linkReturnHash(other.token)}`)
-    renderApp("/")
-    await screen.findByText("这次绑定不是从当前账号发起的，已取消")
-    expect(window.location.hash).toBe("")
-    expect(await githubOf("link_owner")).toBeNull()
-    expect(await githubOf("someone_else")).toBeNull()
-
-    // link_owner's own binding completes on return and opens the account dialog
-    window.history.replaceState(null, "", `/${await linkReturnHash(owner.token)}`)
-    reload("/")
-    const dlg = await screen.findByRole("dialog")
-    await waitFor(() => expect(dlg.textContent).toContain("@octo-ee"))
-    expect(await githubOf("link_owner")).toBe("octo-ee")
+    await waitFor(() => expect(svc.navigations).toHaveLength(1))
+    const out = new URL(svc.navigations[0])
+    expect(`${out.origin}${out.pathname}`).toBe(`${ACCOUNT}/logout`)
+    expect(out.searchParams.get("app")).toBe("ohmwork")
+    expect(out.searchParams.get("return_to")).toBe(window.location.href)
+    expect(localStorage.getItem("ohmwork:token")).toBeNull()
+    // the site token is revoked on the server
+    const me = await handleRequest(new Request(`${ACCOUNT}/v1/me`, { headers: { Authorization: `Bearer ${acc.token}` } }), svc.env)
+    expect(me.status).toBe(401)
   })
 
-  it("completes GitHub OAuth return hash, binds username/password, and preserves normal section anchors", async () => {
-    const { env, ghFetch } = installWorkerFetch({ withGithub: true })
-
-    const start = await handleRequest(
-      new Request(`${API_ORIGIN}/auth/github/start?returnTo=/&origin=http://localhost:3000`),
-      env,
-      { fetchImpl: ghFetch },
-    )
-    const state = new URL(start.headers.get("Location")!).searchParams.get("state")!
-    const cb = await handleRequest(
-      new Request(`${API_ORIGIN}/auth/github/callback?code=c1&state=${state}`),
-      env,
-      { fetchImpl: ghFetch },
-    )
-    const hash = new URL(cb.headers.get("Location")!).hash
-
-    window.history.replaceState(null, "", `/${hash}`)
-    renderApp("/")
-
-    await waitFor(() => expect(screen.getByRole("button", { name: "Octo" })).toBeTruthy())
-    expect(window.location.hash).toBe("")
-
-    fireEvent.click(screen.getByRole("button", { name: "Octo" }))
-    const dlg = await screen.findByRole("dialog")
-    expect(dlg.textContent).toContain("@octo-ee")
-    expect(dlg.textContent).toContain("绑定密码后可解绑")
-
-    fireEvent.click(within(dlg).getByRole("button", { name: "绑定用户名和密码" }))
-    fireEvent.change(within(dlg).getByLabelText("用户名"), { target: { value: "octo_local" } })
-    fireEvent.change(within(dlg).getByLabelText("密码"), { target: { value: "octopass123" } })
-    fireEvent.change(within(dlg).getByLabelText("确认密码"), { target: { value: "octopass123" } })
-    fireEvent.click(within(dlg).getByRole("button", { name: "保存绑定" }))
-
-    await waitFor(() => expect(within(dlg).getByText("用户名：octo_local")).toBeTruthy())
-    expect(within(dlg).getByRole("button", { name: "解绑 GitHub" })).toBeTruthy()
-
-    // Normal section hash must stay untouched on startup
-    cleanup()
-    resetAuthForTest()
-    localStorage.clear()
+  it("leaves normal section anchors alone", async () => {
+    installAccountService()
     window.history.replaceState(null, "", "/#section-ohm")
-    act(() => {
-      renderApp("/")
-    })
+    renderApp("/")
     await waitFor(() => expect(screen.getByRole("button", { name: "登录同步进度" })).toBeTruthy())
     expect(window.location.hash).toBe("#section-ohm")
   })

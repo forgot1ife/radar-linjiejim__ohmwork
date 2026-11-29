@@ -10,29 +10,32 @@ import {
   type PendingChanges,
 } from "@/curriculum/progress"
 import {
+  accountLogoutUrl,
   ApiError,
-  bindPassword,
-  changePassword,
-  confirmGithubLink,
+  authorizeUrl,
   exchangeCode,
-  fetchConfig,
   fetchMe,
-  githubLoginUrl,
   isSyncEnabled,
-  login,
   logout,
   mergeProgress,
   patchProgress,
-  register,
-  startGithubLink,
-  unbindGithub,
+  pkceChallenge,
+  randomUrlSafe,
   type ProgressPayload,
   type PublicUser,
 } from "./api"
 
+/*
+ * Optional sign-in through Jim's shared account center, and progress sync for this site.
+ * Signing in leaves the page for the account center and comes back with #acct_code; see startLogin and initAuth.
+ */
+
 const TOKEN_KEY = "ohmwork:token"
 const USER_KEY = "ohmwork:user"
 const PROMPT_DISMISSED_KEY = "ohmwork:login-prompt-dismissed"
+/** sessionStorage: survives the round trip to the account center in this tab, and nowhere else. */
+const PENDING_LOGIN_KEY = "ohmwork:pending-login"
+const PENDING_LOGIN_TTL_MS = 1000 * 60 * 15
 
 export type AuthStatus = "disabled" | "loading" | "guest" | "authenticated"
 export type SyncState = "idle" | "syncing" | "synced" | "offline"
@@ -40,19 +43,15 @@ export type SyncState = "idle" | "syncing" | "synced" | "offline"
 export interface AuthState {
   status: AuthStatus
   user: PublicUser | null
-  githubEnabled: boolean
   syncState: SyncState
-  dialog: "none" | "auth" | "account"
-  authTab: "login" | "register"
+  dialog: "none" | "account"
 }
 
 const initialState = (): AuthState => ({
   status: isSyncEnabled() ? "loading" : "disabled",
   user: null,
-  githubEnabled: false,
   syncState: "idle",
   dialog: "none",
-  authTab: "login",
 })
 
 let state: AuthState = initialState()
@@ -110,34 +109,71 @@ export function dismissLoginPrompt() {
 }
 
 export function displayName(user: PublicUser): string {
-  if (user.username) return user.username
-  if (user.github) return user.github.name || `@${user.github.login}`
-  return "学习者"
+  return user.username || "学习者"
 }
 
-/** Parse only OAuth callback hashes so regular section anchors (#heading) stay untouched. */
-function parseAuthHash(hash: string): { code?: string; linkCode?: string; error?: string } | null {
-  const raw = hash.startsWith("#") ? hash.slice(1) : hash
-  if (!raw || (!raw.includes("auth_code=") && !raw.includes("link_code=") && !raw.includes("auth_error="))) {
+// ---------------------------------------------------------------- the round trip to the account center
+
+interface PendingLogin {
+  state: string
+  verifier: string
+  redirectUri: string
+  createdAt: number
+}
+
+/** Reads and forgets the sign-in this tab started; a code is only ever exchanged once. */
+function takePendingLogin(): PendingLogin | null {
+  try {
+    const raw = sessionStorage.getItem(PENDING_LOGIN_KEY)
+    sessionStorage.removeItem(PENDING_LOGIN_KEY)
+    if (!raw) return null
+    const p = JSON.parse(raw) as PendingLogin
+    return Date.now() - p.createdAt < PENDING_LOGIN_TTL_MS ? p : null
+  } catch {
     return null
   }
-  const params = new URLSearchParams(raw)
-  const code = params.get("auth_code") ?? undefined
-  const linkCode = params.get("link_code") ?? undefined
-  const error = params.get("auth_error") ?? undefined
-  if (!code && !linkCode && !error) return null
-  return { code, linkCode, error }
 }
 
-const AUTH_ERROR_MESSAGES: Record<string, string> = {
-  github_cancelled: "已取消 GitHub 授权",
-  invalid_state: "登录状态已过期，请重试",
-  github_unconfigured: "当前服务尚未开启 GitHub 登录",
-  github_failed: "GitHub 授权失败，请稍后重试",
+/** Only the account center's return hash; section anchors (#heading) stay untouched. */
+function parseReturnHash(hash: string): { code: string; state: string } | null {
+  const raw = hash.startsWith("#") ? hash.slice(1) : hash
+  if (!raw.includes("acct_code=")) return null
+  const params = new URLSearchParams(raw)
+  const code = params.get("acct_code")
+  const returnedState = params.get("acct_state")
+  return code && returnedState ? { code, state: returnedState } : null
 }
+
+let navigateExternal: (url: string) => void = (url) => {
+  window.location.assign(url)
+}
+
+/** Tests observe full-page navigations without jsdom trying to perform them. */
+export function setExternalNavigatorForTest(fn: ((url: string) => void) | null) {
+  navigateExternal = fn ?? ((url) => window.location.assign(url))
+}
+
+/** Leaves for the account center; it sends the visitor back to this page with a one-time code. */
+export async function startLogin() {
+  const verifier = randomUrlSafe(32)
+  const loginState = randomUrlSafe(24)
+  const redirectUri = window.location.origin + window.location.pathname + window.location.search
+  try {
+    const pending: PendingLogin = { state: loginState, verifier, redirectUri, createdAt: Date.now() }
+    sessionStorage.setItem(PENDING_LOGIN_KEY, JSON.stringify(pending))
+  } catch {
+    notify.error("浏览器禁止了本地存储，无法登录")
+    return
+  }
+  navigateExternal(authorizeUrl({ redirectUri, state: loginState, codeChallenge: await pkceChallenge(verifier) }))
+}
+
+// ---------------------------------------------------------------- signing in and syncing
 
 /** Returns false when local progress could not be merged yet and is queued for the next flush. */
 async function applySignedIn(token: string, user: PublicUser, serverProgress: ProgressPayload): Promise<boolean> {
+  const previous = readToken()
+  if (previous && previous !== token) void logout(previous).catch(() => {})
   writeSession(token, user)
   const localDone = readDoneSnapshot()
   const owner = readProgressOwner()
@@ -151,7 +187,7 @@ async function applySignedIn(token: string, user: PublicUser, serverProgress: Pr
       finalProgress = await mergeProgress(token, localDone)
     } catch {
       // Keep the union locally and queue what the server lacks. Without the queue the next
-      // /auth/me would replace local progress with the server's and the lessons would be gone.
+      // /v1/me would replace local progress with the server's and the lessons would be gone.
       for (const [k, v] of Object.entries(localDone)) {
         if (!(k in serverProgress.done)) unsynced[k] = v
       }
@@ -168,8 +204,8 @@ async function applySignedIn(token: string, user: PublicUser, serverProgress: Pr
   return synced
 }
 
-function signedInMessage(synced: boolean, done = "已登录") {
-  return synced ? `${done}，学习进度已同步` : `${done}，本地进度稍后自动上传`
+function signedInMessage(synced: boolean) {
+  return synced ? "已登录，学习进度已同步" : "已登录，本地进度稍后自动上传"
 }
 
 let flushPromise: Promise<boolean> | null = null
@@ -246,49 +282,39 @@ export async function initAuth() {
   initialized = true
 
   if (!isSyncEnabled()) {
-    emit({ status: "disabled", user: null, githubEnabled: false, syncState: "idle" })
+    emit({ status: "disabled", user: null, syncState: "idle" })
     return
   }
 
   attachRuntimeListeners()
 
-  const configPromise = fetchConfig()
-    .then((c) => emit({ githubEnabled: Boolean(c.githubEnabled) }))
-    .catch(() => {
-      // Service offline or unreachable; keep local experience working quietly
-    })
-
-  const hashAction = parseAuthHash(window.location.hash)
-  if (hashAction) {
+  const returned = parseReturnHash(window.location.hash)
+  if (returned) {
     window.history.replaceState(null, "", window.location.pathname + window.location.search)
-    if (hashAction.error) {
-      const msg = AUTH_ERROR_MESSAGES[hashAction.error] ?? "登录失败，请稍后重试"
-      if (hashAction.error === "github_cancelled") notify.info(msg)
-      else notify.error(msg)
-    } else if (hashAction.code) {
+    const pending = takePendingLogin()
+    // A code this tab did not ask for (an old link, or someone else's code planted in a link) is dropped:
+    // exchanging it would sign this browser into someone else's account.
+    if (!pending || pending.state !== returned.state) {
+      notify.error("这个登录链接已失效，请重新登录")
+    } else {
       try {
-        const res = await exchangeCode(hashAction.code)
+        const res = await exchangeCode(returned.code, pending.verifier, pending.redirectUri)
         notify.success(signedInMessage(await applySignedIn(res.token, res.user, res.progress)))
-        await configPromise
         return
       } catch (err) {
-        notify.error(err instanceof Error ? err.message : "登录凭证已过期，请重新登录")
+        notify.error(err instanceof Error ? err.message : "登录失败，请重新登录")
       }
     }
   }
 
   const token = readToken()
   if (!token) {
-    if (hashAction?.linkCode) notify.error("登录已失效，请登录后重新绑定 GitHub")
     emit({ status: "guest", user: null, syncState: "idle" })
-    await configPromise
     return
   }
 
   const cached = readCachedUser()
-  if (cached) {
-    emit({ status: "authenticated", user: cached, syncState: "syncing" })
-  }
+  if (cached) emit({ status: "authenticated", user: cached, syncState: "syncing" })
 
   try {
     const me = await fetchMe(token)
@@ -302,8 +328,6 @@ export async function initAuth() {
       replaceProgress(me.progress.done, me.user.id)
       emit({ syncState: "synced" })
     }
-
-    if (hashAction?.linkCode) await finishGithubLink(token, hashAction.linkCode)
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
       writeSession(null, null)
@@ -315,96 +339,14 @@ export async function initAuth() {
       emit({ status: "guest", user: null, syncState: "offline" })
     }
   }
-
-  await configPromise
-}
-
-/**
- * The OAuth callback only hands back a one-time link code; binding happens here, with the session that
- * started it. A link code that reaches someone else's browser (a forwarded GitHub link) is refused.
- */
-async function finishGithubLink(token: string, code: string) {
-  try {
-    const { user } = await confirmGithubLink(token, code)
-    writeSession(token, user)
-    emit({ user, dialog: "account" })
-    notify.success("已绑定 GitHub 账号")
-  } catch (err) {
-    notify.error(err instanceof Error ? err.message : "绑定 GitHub 失败，请重试")
-  }
-}
-
-export function openAuthDialog(tab: "login" | "register" = "login") {
-  emit({ dialog: "auth", authTab: tab })
 }
 
 export function openAccountDialog() {
   emit({ dialog: "account" })
 }
 
-export function closeAuthDialogs() {
+export function closeAccountDialog() {
   emit({ dialog: "none" })
-}
-
-export function setAuthTab(tab: "login" | "register") {
-  emit({ authTab: tab })
-}
-
-export async function loginWithPassword(username: string, password: string) {
-  const res = await login(username, password)
-  notify.success(signedInMessage(await applySignedIn(res.token, res.user, res.progress)))
-}
-
-export async function registerWithPassword(username: string, password: string) {
-  const res = await register(username, password)
-  notify.success(signedInMessage(await applySignedIn(res.token, res.user, res.progress), "账号已创建"))
-}
-
-let navigateExternal: (url: string) => void = (url) => {
-  window.location.assign(url)
-}
-
-/** Tests can observe full-page OAuth redirects without triggering jsdom navigation errors. */
-export function setExternalNavigatorForTest(fn: ((url: string) => void) | null) {
-  navigateExternal = fn ?? ((url) => window.location.assign(url))
-}
-
-export function startGithubLogin(returnTo?: string) {
-  const target = returnTo ?? window.location.pathname + window.location.search
-  navigateExternal(githubLoginUrl(target, window.location.origin))
-}
-
-export async function startGithubBind(returnTo?: string) {
-  const token = readToken()
-  if (!token) throw new ApiError(401, "请先登录")
-  const target = returnTo ?? window.location.pathname + window.location.search
-  const { url } = await startGithubLink(token, target, window.location.origin)
-  navigateExternal(url)
-}
-
-export async function bindUsernamePassword(username: string, password: string) {
-  const token = readToken()
-  if (!token) throw new ApiError(401, "请先登录")
-  const { user } = await bindPassword(token, username, password)
-  writeSession(token, user)
-  emit({ user })
-  notify.success("已绑定用户名和密码")
-}
-
-export async function updatePassword(currentPassword: string, newPassword: string) {
-  const token = readToken()
-  if (!token) throw new ApiError(401, "请先登录")
-  await changePassword(token, currentPassword, newPassword)
-  notify.success("密码已更新，其他设备需要重新登录")
-}
-
-export async function unlinkGithubAccount() {
-  const token = readToken()
-  if (!token) throw new ApiError(401, "请先登录")
-  const { user } = await unbindGithub(token)
-  writeSession(token, user)
-  emit({ user })
-  notify.success("已解绑 GitHub 账号")
 }
 
 export async function syncNow() {
@@ -434,15 +376,26 @@ export async function syncNow() {
   }
 }
 
+/**
+ * Signs out here, then passes through the account center so it does not stay signed in behind us (on a shared
+ * computer the next person would otherwise get "continue as ..."). Offline, only this site signs out.
+ */
 export async function signOut() {
   const token = readToken()
   writeSession(null, null)
   writePendingChanges({})
   emit({ status: "guest", user: null, syncState: "idle", dialog: "none" })
-  notify.info("已退出登录，本地进度仍保留")
+  let reachable = false
   if (token) {
-    void logout(token).catch(() => {})
+    try {
+      await logout(token)
+      reachable = true
+    } catch (err) {
+      reachable = err instanceof ApiError && err.status !== 0
+    }
   }
+  if (reachable) navigateExternal(accountLogoutUrl(window.location.href))
+  else notify.info("已退出登录，本地进度仍保留")
 }
 
 export function resetAuthForTest() {

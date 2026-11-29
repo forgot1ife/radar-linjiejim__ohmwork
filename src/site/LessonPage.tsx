@@ -6,7 +6,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button, IconButton } from "@/components/ui/button"
 import { Page } from "@/components/ui/page"
 import { StateView } from "@/components/ui/state"
-import { dismissLoginPrompt, isLoginPromptDismissed, openAuthDialog, useAuth } from "@/auth/store"
+import { dismissLoginPrompt, isLoginPromptDismissed, startLogin, useAuth } from "@/auth/store"
 import { LESSONS, chapterPath, findLesson, lessonPath, type Level } from "@/curriculum/curriculum"
 import { setLessonDone, useProgress } from "@/curriculum/progress"
 import { TocContext, mdxComponents } from "@/mdx/components"
@@ -201,7 +201,7 @@ export function LessonPage() {
               进度已保存在本地。登录账号后，换设备或清缓存也不会丢。
             </p>
             <div className="flex items-center gap-1.5">
-              <Button size="sm" variant="secondary" onClick={() => openAuthDialog("login")}>
+              <Button size="sm" variant="secondary" onClick={() => void startLogin()}>
                 登录保存进度
               </Button>
               <Button

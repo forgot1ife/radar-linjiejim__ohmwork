@@ -1,17 +1,14 @@
 import type { DoneMap, PendingChanges } from "@/curriculum/progress"
 
-export interface GitHubIdentity {
-  id: string
-  login: string
-  name: string | null
-  avatarUrl: string | null
-}
+/*
+ * Client for Jim's shared account service (worker/, https://account.jimlin.me). Passwords are only typed on
+ * the account center; this site sends the visitor there, gets a one-time code back and exchanges it (with
+ * its PKCE verifier) for a session of its own. See worker/README.md for the protocol.
+ */
 
 export interface PublicUser {
   id: string
   username: string | null
-  hasPassword: boolean
-  github: GitHubIdentity | null
   createdAt: number
 }
 
@@ -20,7 +17,7 @@ export interface ProgressPayload {
   updatedAt: number
 }
 
-export interface AuthResponse {
+export interface SessionResponse {
   token: string
   user: PublicUser
   progress: ProgressPayload
@@ -28,12 +25,8 @@ export interface AuthResponse {
 
 export interface MeResponse {
   user: PublicUser
+  app: string
   progress: ProgressPayload
-}
-
-export interface AuthConfigResponse {
-  ok: boolean
-  githubEnabled: boolean
 }
 
 export class ApiError extends Error {
@@ -45,33 +38,35 @@ export class ApiError extends Error {
   }
 }
 
-let apiBaseOverride: string | null = null
+let accountBaseOverride: string | null = null
 
-/** Tests can point the auth client at a mock or local worker URL (pass "" to disable). */
-export function setApiBaseForTest(url: string | null) {
-  apiBaseOverride = url
+/** Tests point the client at an in-memory account service (pass "" to disable). */
+export function setAccountBaseForTest(url: string | null) {
+  accountBaseOverride = url
 }
 
-export function getApiBase(): string {
-  if (apiBaseOverride !== null) return apiBaseOverride.replace(/\/+$/, "")
-  const configured = (import.meta.env.VITE_API_BASE as string | undefined)?.trim()
+export function getAccountBase(): string {
+  if (accountBaseOverride !== null) return accountBaseOverride.replace(/\/+$/, "")
+  const configured = (import.meta.env.VITE_ACCOUNT_BASE as string | undefined)?.trim()
   if (configured) return configured.replace(/\/+$/, "")
-  // In Vite dev, /api proxies to http://127.0.0.1:8787 (vite.config.ts) so local full-stack dev needs no .env.
-  // In tests or production without VITE_API_BASE, cloud sync stays off and the site stays pure-local.
-  if (import.meta.env.DEV && import.meta.env.MODE !== "test") return "/api"
+  // `npm run dev` talks to `npm run dev:worker`. In tests, and in production builds without
+  // VITE_ACCOUNT_BASE, sign-in is off and the site stays local-only.
+  if (import.meta.env.DEV && import.meta.env.MODE !== "test") return "http://127.0.0.1:8787"
   return ""
 }
 
-export function isSyncEnabled(): boolean {
-  return getApiBase().length > 0
+/** This site's id in the account service's registry (worker/wrangler.toml [vars.APPS]). */
+export function getAppId(): string {
+  return (import.meta.env.VITE_ACCOUNT_APP as string | undefined)?.trim() || "ohmwork"
 }
 
-async function requestJson<T>(
-  path: string,
-  opts: { method?: string; token?: string; body?: unknown } = {},
-): Promise<T> {
-  const base = getApiBase()
-  if (!base) throw new ApiError(0, "云同步服务未配置")
+export function isSyncEnabled(): boolean {
+  return getAccountBase().length > 0
+}
+
+async function requestJson<T>(path: string, opts: { method?: string; token?: string; body?: unknown } = {}): Promise<T> {
+  const base = getAccountBase()
+  if (!base) throw new ApiError(0, "账号服务未配置")
   const headers: Record<string, string> = {}
   if (opts.token) headers.Authorization = `Bearer ${opts.token}`
   if (opts.body !== undefined) headers["Content-Type"] = "application/json"
@@ -84,7 +79,7 @@ async function requestJson<T>(
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
     })
   } catch {
-    throw new ApiError(0, "无法连接到同步服务，请检查网络后重试")
+    throw new ApiError(0, "无法连接到账号服务，请检查网络后重试")
   }
 
   let data: unknown = null
@@ -103,77 +98,67 @@ async function requestJson<T>(
   return data as T
 }
 
-export function fetchConfig(): Promise<AuthConfigResponse> {
-  return requestJson<AuthConfigResponse>("/auth/config")
+// ---------------------------------------------------------------- PKCE
+
+function base64Url(bytes: Uint8Array): string {
+  let binary = ""
+  for (const b of bytes) binary += String.fromCharCode(b)
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
+}
+
+export function randomUrlSafe(bytes = 32): string {
+  const buf = new Uint8Array(bytes)
+  crypto.getRandomValues(buf)
+  return base64Url(buf)
+}
+
+export async function pkceChallenge(verifier: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))
+  return base64Url(new Uint8Array(digest))
+}
+
+// ---------------------------------------------------------------- account center URLs
+
+export function authorizeUrl(params: { redirectUri: string; state: string; codeChallenge: string }): string {
+  const q = new URLSearchParams({
+    app: getAppId(),
+    redirect_uri: params.redirectUri,
+    state: params.state,
+    code_challenge: params.codeChallenge,
+    code_challenge_method: "S256",
+  })
+  return `${getAccountBase()}/authorize?${q.toString()}`
+}
+
+export function accountCenterUrl(): string {
+  return `${getAccountBase()}/`
+}
+
+export function accountLogoutUrl(returnTo: string): string {
+  return `${getAccountBase()}/logout?${new URLSearchParams({ app: getAppId(), return_to: returnTo }).toString()}`
+}
+
+// ---------------------------------------------------------------- site API
+
+export function exchangeCode(code: string, verifier: string, redirectUri: string): Promise<SessionResponse> {
+  return requestJson<SessionResponse>("/v1/token", {
+    method: "POST",
+    body: { app: getAppId(), code, code_verifier: verifier, redirect_uri: redirectUri },
+  })
 }
 
 export function fetchMe(token: string): Promise<MeResponse> {
-  return requestJson<MeResponse>("/auth/me", { token })
-}
-
-export function register(username: string, password: string): Promise<AuthResponse> {
-  return requestJson<AuthResponse>("/auth/register", { method: "POST", body: { username, password } })
-}
-
-export function login(username: string, password: string): Promise<AuthResponse> {
-  return requestJson<AuthResponse>("/auth/login", { method: "POST", body: { username, password } })
+  return requestJson<MeResponse>("/v1/me", { token })
 }
 
 export function logout(token: string): Promise<{ ok: boolean }> {
-  return requestJson<{ ok: boolean }>("/auth/logout", { method: "POST", token })
-}
-
-export function exchangeCode(code: string): Promise<AuthResponse> {
-  return requestJson<AuthResponse>("/auth/exchange", { method: "POST", body: { code } })
-}
-
-export function githubLoginUrl(returnTo: string, origin: string): string {
-  const base = getApiBase()
-  const params = new URLSearchParams({ returnTo, origin })
-  return `${base}/auth/github/start?${params.toString()}`
-}
-
-export function startGithubLink(token: string, returnTo: string, origin: string): Promise<{ url: string }> {
-  return requestJson<{ url: string }>("/auth/github/link-start", {
-    method: "POST",
-    token,
-    body: { returnTo, origin },
-  })
-}
-
-/** Completes a GitHub binding with the session that started it (see worker /account/github/link-confirm). */
-export function confirmGithubLink(token: string, code: string): Promise<{ user: PublicUser }> {
-  return requestJson<{ user: PublicUser }>("/account/github/link-confirm", { method: "POST", token, body: { code } })
-}
-
-export function bindPassword(token: string, username: string, password: string): Promise<{ user: PublicUser }> {
-  return requestJson<{ user: PublicUser }>("/account/bind-password", {
-    method: "POST",
-    token,
-    body: { username, password },
-  })
-}
-
-export function changePassword(
-  token: string,
-  currentPassword: string,
-  newPassword: string,
-): Promise<{ ok: boolean }> {
-  return requestJson<{ ok: boolean }>("/account/password", {
-    method: "POST",
-    token,
-    body: { currentPassword, newPassword },
-  })
-}
-
-export function unbindGithub(token: string): Promise<{ user: PublicUser }> {
-  return requestJson<{ user: PublicUser }>("/account/unbind-github", { method: "POST", token })
+  return requestJson<{ ok: boolean }>("/v1/logout", { method: "POST", token })
 }
 
 export function mergeProgress(token: string, done: DoneMap): Promise<ProgressPayload> {
-  return requestJson<ProgressPayload>("/progress/merge", { method: "POST", token, body: { done } })
+  return requestJson<ProgressPayload>("/v1/progress/merge", { method: "POST", token, body: { done } })
 }
 
 export function patchProgress(token: string, changes: PendingChanges): Promise<ProgressPayload> {
-  return requestJson<ProgressPayload>("/progress", { method: "PATCH", token, body: { changes } })
+  return requestJson<ProgressPayload>("/v1/progress", { method: "PATCH", token, body: { changes } })
 }
