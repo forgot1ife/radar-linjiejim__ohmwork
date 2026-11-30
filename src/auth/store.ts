@@ -57,7 +57,8 @@ function tell(notice: AccountNotice) {
     case "link-expired":
       return notify.error(t.linkExpired)
     case "sign-in-failed":
-      return notify.error(notice.error.status === 0 ? t.unreachable : (notice.error.serverMessage ?? t.signInFailed))
+      // the account center's own error text is Chinese only: say it in this page's language instead
+      return notify.error(notice.error.status === 0 ? t.unreachable : t.signInFailed)
     case "session-expired":
       return notify.warning(notice.during === "sync" ? t.expiredSaved : t.expired)
     case "synced":

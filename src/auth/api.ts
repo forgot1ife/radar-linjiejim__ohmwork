@@ -14,11 +14,9 @@ export function setAccountBaseForTest(url: string | null) {
 export function getAccountBase(): string {
   if (accountBaseOverride !== null) return accountBaseOverride.replace(/\/+$/, "")
   const configured = (import.meta.env.VITE_ACCOUNT_BASE as string | undefined)?.trim()
-  if (configured) return configured.replace(/\/+$/, "")
-  // `npm run dev` talks to `npm run dev:account`. In tests, and in production builds without
-  // VITE_ACCOUNT_BASE, sign-in is off and the site stays local-only.
-  if (import.meta.env.DEV && import.meta.env.MODE !== "test") return "http://127.0.0.1:8787"
-  return ""
+  // Without VITE_ACCOUNT_BASE sign-in is off and the site stays local-only, in development too:
+  // `npm run dev:account` starts a local account center and sets it.
+  return configured ? configured.replace(/\/+$/, "") : ""
 }
 
 /** This site's id in the account center's registry (jim-learn's courses.ts). */

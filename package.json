@@ -4,7 +4,7 @@
   "description": "Ohmwork · 交互式电子电路学堂",
   "scripts": {
     "dev": "vite",
-    "dev:account": "jim-learn-account",
+    "dev:account": "jim-learn-account vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",

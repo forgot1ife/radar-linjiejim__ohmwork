@@ -123,11 +123,41 @@ afterEach(async () => {
 
 describe("optional sign-in & cloud sync", () => {
   it("stays completely hidden when the account service is unconfigured", async () => {
+    const fetchSpy = vi.fn()
+    vi.stubGlobal("fetch", fetchSpy)
     renderApp("/learn/basics/ohms-law")
     expect(screen.queryByRole("button", { name: "登录同步进度" })).toBeNull()
     expect(screen.queryByRole("button", { name: "登录" })).toBeNull()
     fireEvent.click(screen.getByRole("button", { name: "完成本课" }))
     expect(screen.queryByRole("button", { name: "登录" })).toBeNull()
+    // purely local: the lesson is done here, and nothing went over the network
+    expect(localDone()).toEqual(["basics/ohms-law"])
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
+  it("keeps working when the account center can't be reached, and uploads once it can", async () => {
+    const svc = installAccountService()
+    signInBrowserAs(await svc.issueToken("commuter"))
+    svc.offline.add("*")
+    renderApp("/learn/basics/ohms-law")
+
+    // still signed in from this device's copy, marked offline
+    await waitFor(() => expect(screen.getByLabelText("离线")).toBeTruthy())
+    expect(screen.getByRole("button", { name: /commuter/ })).toBeTruthy()
+
+    // learning goes on; the lesson waits in the queue
+    fireEvent.click(screen.getByRole("button", { name: "完成本课" }))
+    expect(localDone()).toEqual(["basics/ohms-law"])
+    await waitFor(() => expect(localStorage.getItem("ohmwork:progress-pending")).toContain("basics/ohms-law"))
+    expect(await svc.serverDone("commuter")).toEqual([])
+
+    // back online
+    svc.offline.clear()
+    act(() => {
+      window.dispatchEvent(new Event("online"))
+    })
+    await waitFor(async () => expect(await svc.serverDone("commuter")).toEqual(["basics/ohms-law"]))
+    await waitFor(() => expect(localStorage.getItem("ohmwork:progress-pending")).toBeNull())
   })
 
   it("ends each lesson with one quiet 登录 for guests, and nothing pops up on completion", async () => {

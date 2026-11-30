@@ -32,14 +32,11 @@ Ohmwork 就是填这块的。每个概念配一个能动手的模型：拖电压
 
 ```bash
 npm install
-npm run dev        # http://localhost:5273
+npm run dev           # http://localhost:5273，纯本地，不连账号服务
+npm run dev:account   # 同上，再起一个本地账号中心 http://127.0.0.1:8787 并连上它，联调登录和进度同步用
 ```
 
-需要本地联调登录和进度同步时，另开一个终端启动本地账号服务（[jim-learn](https://github.com/linjiejim/jim-learn) 带的 `jim-learn-account`，Node 22 内置 SQLite 直接运行，自动建表，数据存在 `.account.sqlite`）：
-
-```bash
-npm run dev:account   # 账号中心 http://127.0.0.1:8787，开发模式下站点自动连它
-```
+`dev:account` 用的是 [jim-learn](https://github.com/linjiejim/jim-learn) 带的 `jim-learn-account`：Node 22 内置 SQLite 直接运行，自动建表，数据存在 `.account.sqlite`。
 
 ```bash
 npm run build      # 类型检查 + 打包到 dist/

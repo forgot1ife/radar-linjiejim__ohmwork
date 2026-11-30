@@ -43,6 +43,7 @@ Plus three reference pages: a toolbox of everyday calculators, a schematic symbo
 ```bash
 npm install
 npm run dev        # http://localhost:5273 (English under /en)
+npm run dev:account   # the same, plus a local account center to try sign-in and progress sync
 ```
 
 ```bash
