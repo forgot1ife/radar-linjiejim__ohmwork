@@ -35,10 +35,10 @@ npm install
 npm run dev        # http://localhost:5273
 ```
 
-需要本地联调登录和进度同步时，另开一个终端启动本地账号服务（Node 22 内置 SQLite 直接运行，自动执行 `worker/migrations/` 建表，数据存在 `.worker.sqlite`）：
+需要本地联调登录和进度同步时，另开一个终端启动本地账号服务（[jim-learn](https://github.com/linjiejim/jim-learn) 带的 `jim-learn-account`，Node 22 内置 SQLite 直接运行，自动建表，数据存在 `.account.sqlite`）：
 
 ```bash
-npm run dev:worker   # 账号中心 http://127.0.0.1:8787，开发模式下站点自动连它
+npm run dev:account   # 账号中心 http://127.0.0.1:8787，开发模式下站点自动连它
 ```
 
 ```bash
@@ -71,12 +71,7 @@ node scripts/pr-assets.mjs 5 login.png account.png   # 5 是 PR 号；还没开 
 - **域名**：在仓库的 Pages 设置里绑定。DNS 在腾讯云 DNSPod，记录为 `CNAME ohmwork → linjiejim.github.io.`
 - **页面路由**：用的是路径式路由。打包时给每个页面（课程、章节、工具、速查）各写一份 HTML，带它自己的标题、描述和分享卡片，深层链接直接返回 200；另写 `404.html`（不进搜索）兜住其余地址，和 `sitemap.xml`。页面清单和文案在 `src/site/seo.ts`，加课不用另外登记。
 - **分享图**：首页用 `public/og.png`（1200 × 630，首页首屏截图）和 `public/apple-touch-icon.png`，由 `scripts/og-image.mjs` 生成，改了首页或品牌标记后开着开发服务器重跑一次。其余每个页面（课程、章节、工具、速查）各有一张卡片 `public/og/<页面路径>.png`，用同一个模板画：背景、品牌和版式共用，只换文字（章节、标题、摘要、难度和时长，来自 `src/site/seo.ts` 里每页的 `card`）。改了课名、摘要或加了课，跑 `node scripts/og-cards.mjs`，只重画变了的；不重画，`npm test` 会指出哪张过期了。改了模板本身，把 `seo.ts` 里的 `OG_TEMPLATE` 加一再跑 `--all`。
-- **可选的登录与进度同步**：账号服务在 `worker/`，是 Jim 各站点共用的一套账号，部署在 Jim 个人 Cloudflare 账号的 `https://account.jimlin.me`，协议和新站点接入方法见 [`worker/README.md`](worker/README.md)。站点没配 `VITE_ACCOUNT_BASE` 时保持纯本地模式，不显示登录入口。不用 `*.workers.dev`：它在中国大陆基本打不开；`linjiejim.com` 的 DNS 在 DNSPod，Worker 也挂不上去，所以用 Cloudflare 上的 `jimlin.me`。要开启时（命令都在 `worker/` 下跑，步骤也写在 `worker/wrangler.toml` 开头）：
-  1. 登录个人账号。本机 wrangler 默认登录的是另一个账号，别切换它，给个人账号建一个命名登录并绑到仓库目录（wrangler 4.169 起支持，仍是实验功能）：`npx wrangler auth create personal`，再 `npx wrangler auth activate personal <仓库根目录>`；之后在仓库里（含 `.claude/worktrees/` 下的工作树）跑 wrangler 都用这个账号，`npx wrangler whoami` 可核对。不想用实验功能时，改用只授权个人账户的 API token（Workers Scripts、D1、Workers Routes 编辑，jimlin.me 的 Zone 读取），写进 `worker/.env` 的 `CLOUDFLARE_API_TOKEN`（已忽略，不进 git，wrangler 会自动读）。
-  2. 创建 D1 数据库并把 `database_id` 填进 `worker/wrangler.toml`：`npm install && npx wrangler d1 create jim-account`。
-  3. 执行建表迁移：`npx wrangler d1 migrations apply jim-account --remote`。
-  4. 部署：`npx wrangler deploy`，首次部署会自动在 `jimlin.me` 下建好 `account` 的记录和证书。
-  5. 在本仓库的 **Settings → Variables → Actions** 新增 `VITE_ACCOUNT_BASE` = `https://account.jimlin.me`，重新触发一次 Pages 部署即可。
+- **可选的登录与进度同步**：用 Jim 各门课共用的账号中心 `https://account.jimlin.me`。账号服务、协议和这里用的客户端核心都在 [jim-learn](https://github.com/linjiejim/jim-learn) 仓库（原来的 `worker/` 已经搬过去），部署也在那边做；本仓库只有 `src/auth/`：界面、文案和进度的对接。构建时带 `VITE_ACCOUNT_BASE`（仓库 **Settings → Variables → Actions** 里设成 `https://account.jimlin.me`，`deploy.yml` 会读）才显示登录入口；没配就是纯本地模式。
 
 ## 内容
 
@@ -94,7 +89,7 @@ node scripts/pr-assets.mjs 5 login.png account.png   # 5 是 PR 号；还没开 
 
 ```
 src/
-  auth/          可选登录（跳转账号中心）与进度同步客户端
+  auth/          可选登录与进度同步：jim-learn 客户端核心的界面、文案和进度对接
   i18n/          语言：路径前缀、站点自己的中英文、组件取文字的 useCopy
   curriculum/    课程目录和学习进度
   content/       课程正文，<章>/<课>.mdx
@@ -104,7 +99,6 @@ src/
   site/          站点外壳和页面（首页、章节页、课程页、工具箱、符号速查、术语表）
   components/ui/ jim-uiux 设计系统组件
   tests/         课程冒烟测试、设计守卫、账号与同步测试
-worker/          各站点共用的账号服务：账号中心 + 进度同步（Cloudflare Worker + D1），接入说明见 worker/README.md
 docs/
   AUTHORING.md   怎么写一节课、怎么写交互组件
   DESIGN.md      设计系统的用法和例外
